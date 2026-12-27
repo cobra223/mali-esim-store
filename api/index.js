@@ -40,10 +40,10 @@ const hex=x=>[...new Uint8Array(x)].map(v=>v.toString(16).padStart(2,'0')).join(
 const sha=async t=>hex(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t)));
 async function pass(pw,salt){const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveBits']);
  return hex(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:new TextEncoder().encode(salt),iterations:100000},k,256));}
-const sid=req=>((req.headers.get('cookie')||'').match(/(?:^|; )sid=([0-9a-f-]{36})/)||[])[1];
+const sid=req=>((req.headers.get('authorization')||'').match(/^Bearer ([0-9a-f-]{36})$/)||(req.headers.get('cookie')||'').match(/(?:^|; )sid=([0-9a-f-]{36})/)||[])[1];
 const cookie=(v,age)=>({'set-cookie':'sid='+v+'; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age='+age});
 async function session(env,req){const t=sid(req);if(!t)return null;
- const r=await sql(env,'select s.admin,s.token,u.id,u.nom,u.email,u.whatsapp from sessions s left join users u on u.id=s.user_id where s.token in($1,$2) and s.expires>now()',[await sha(t),await sha(t+env.ADMIN_PASSWORD)]);
+ const r=await sql(env,'select s.admin,s.token,u.id,u.nom,u.email,u.whatsapp from sessions s left join users u on u.id=s.user_id where s.token in($1,$2) and s.expires>now() and coalesce(u.refuse,false)=false',[await sha(t),await sha(t+env.ADMIN_PASSWORD)]);
  return r[0]||null;}
 async function open(env,userId,admin){const t=crypto.randomUUID(),age=admin?43200:2592000;
  await sql(env,'insert into sessions(token,user_id,admin,expires) values($1,$2,$3,now()+make_interval(secs=>$4))',[await sha(t+(admin?env.ADMIN_PASSWORD:'')),userId,admin,age]);
@@ -77,8 +77,8 @@ async function api(req,env,p){
  if(req.method==='POST'&&p==='/api/login'){
   const em=String(b.email||'').trim().toLowerCase(),k='u:'+em+':'+ip;
   if(await blocked(env,k)) return J({error:WAIT},429);
-  const u=(await sql(env,'select id,salt,hash from users where email=$1',[em]))[0];
-  if(u&&u.hash===await pass(String(b.password||'').slice(0,100),u.salt)) return open(env,u.id,false);
+  const u=(await sql(env,'select id,salt,hash,refuse from users where email=$1',[em]))[0];
+  if(u&&u.hash===await pass(String(b.password||'').slice(0,100),u.salt)) return u.refuse?J({error:'Ce compte a été refusé. Contactez la boutique.'},403):open(env,u.id,false);
   await failed(env,k);return J({error:'E-mail ou mot de passe incorrect.'},401);
  }
  if(req.method==='POST'&&p==='/api/admin/login'){
@@ -117,6 +117,21 @@ async function api(req,env,p){
   more:(await sql(env,"select count(distinct o.whatsapp)::int clients,(count(*) filter(where p.type='illimitee' and o.paiement='paye'))::int illim,(count(*) filter(where p.type='limitee' and o.paiement='paye'))::int lim,(count(*) filter(where o.preuve is not null and o.paiement='en_attente' and o.livraison<>'annulee'))::int averifier from orders o left join products p on p.id=o.product_id"))[0],
   orders:await sql(env,'select id,produit,prix,nom,whatsapp,email,paiement,livraison,moyen,preuve is not null as preuve,instructions,created_at,preuve_at,delivered_at from orders order by id desc limit 100')});
  if(p==='/api/admin/subscribe') return subscribe(env,b.endpoint,'admin');
+ if(p==='/api/admin/clients') return J(await sql(env,"select u.refuse,u.id,u.nom,u.email,u.whatsapp,u.created_at,count(o.id)::int commandes,coalesce(sum(o.prix) filter(where o.paiement='paye'),0)::int total from users u left join orders o on o.user_id=u.id group by u.id order by u.id desc"));
+ if(p==='/api/admin/reset'&&req.method==='POST'){
+  const pw=crypto.randomUUID().replace(/-/g,'').slice(0,12),salt=crypto.randomUUID();
+  const r=await sql(env,'update users set salt=$2,hash=$3 where id=$1 returning id,email',[b.id,salt,await pass(pw,salt)]);
+  if(!r[0]) return J({error:'Client introuvable.'},404);
+  await sql(env,'delete from sessions where user_id=$1',[b.id]);
+  await sql(env,"delete from login_fails where k like 'u:'||$1||':%'",[r[0].email]);
+  return J({password:pw});
+ }
+ if(p==='/api/admin/client-delete'&&req.method==='POST'){await sql(env,'delete from users where id=$1',[b.id]);return J({ok:true});}
+ if(p==='/api/admin/client-status'&&req.method==='POST'){
+  await sql(env,'update users set refuse=$2 where id=$1',[b.id,b.refuse===true]);
+  if(b.refuse===true) await sql(env,'delete from sessions where user_id=$1',[b.id]);
+  return J({ok:true});
+ }
  if(p==='/api/admin/proof'){const r=await sql(env,'select preuve from orders where id=$1',[b.id]);return J(r[0]||{});}
  if(p==='/api/admin/products'){
   const v=[b.type,String(b.nom||'').trim(),b.description||'',b.volume||'',String(b.duree||'').trim(),Number(b.prix),b.actif!==false];
@@ -204,6 +219,9 @@ function field(l,n,t,x){return '<label>'+l+'<input name="'+n+'" type="'+t+'" '+(
 function card(t,sub,body){return '<div class="auth"><div class="ah"><svg viewBox="0 0 40 40" width="40" height="40" aria-hidden="true"><rect width="40" height="40" rx="11" fill="#0d7a38"/><path d="M12 8h11l7 7v17H12z" fill="#fff"/><rect x="16" y="19" width="10" height="9" rx="2" fill="#FCD116"/></svg><h2>'+t+'</h2><p>'+sub+'</p></div>'+body+'</div>'}
 function pick(n){['lo','re'].forEach(function(id,i){document.getElementById(id).hidden=i!==n;document.getElementById('tb'+i).className=i===n?'sel':''})}
 function mark(){var h=location.hash||'#/';[].forEach.call(document.querySelectorAll('header nav a'),function(a){a.className=a.getAttribute('href')===h?'on':''})}
+async function reset(id){if(!confirm('Créer un nouveau mot de passe pour ce client ?'))return;try{var r=await api('/api/admin/reset',{id:id});prompt('Nouveau mot de passe (copiez-le, il ne sera plus affiché) :',r.password)}catch(x){fail(x)}}
+async function drop(id){if(!confirm('Supprimer ce compte ? Ses commandes restent dans la liste.'))return;try{await api('/api/admin/client-delete',{id:id});route()}catch(x){fail(x)}}
+async function status(id,r){if(!confirm(r?'Refuser ce compte ?':'Réactiver ce compte ?'))return;try{await api('/api/admin/client-status',{id:id,refuse:r});route()}catch(x){fail(x)}}
 function day(d){return d?new Date(d).toLocaleString('fr-FR'):'-'}
 async function route(){clearInterval(timer);mark();var h=location.hash.slice(2).split('/');
  try{
@@ -241,6 +259,8 @@ async function admin(){D=await api('/api/admin/data');var S=D.stats;
   if(o.paiement==='paye')a+=btn(i,'rembourse','Marquer remboursé');
   if(o.livraison!=='livree'&&o.livraison!=='annulee')a+=btn(i,'annuler','Annuler');
   s+='<div class="c o"><b>#'+i+' '+e(o.nom)+'</b><br>WhatsApp : <a href="https://wa.me/'+e(o.whatsapp.replace(/\D/g,''))+'">'+e(o.whatsapp)+'</a><br>E-mail : '+e(o.email)+'<br>Forfait : '+e(o.produit)+' ('+o.prix+' FCFA)<br>Moyen : '+e(o.moyen||'-')+'<br>Commandée : '+day(o.created_at)+'<br>Capture : '+day(o.preuve_at)+'<br>Livrée : '+day(o.delivered_at)+'<br>Statut : '+L[o.paiement]+' / '+L[o.livraison]+(o.instructions?'<br>Instructions : '+e(o.instructions):'')+'<br>'+a+'</div>'});
+ var C=await api('/api/admin/clients');s+='<h2>Clients inscrits ('+C.length+')</h2>';
+ C.forEach(function(c){s+='<div class="c o"><b>'+e(c.nom)+'</b>'+(c.refuse?' (REFUSÉ)':'')+'<br>E-mail : '+e(c.email)+'<br>WhatsApp : <a href="https://wa.me/'+e(c.whatsapp.replace(/\D/g,''))+'">'+e(c.whatsapp)+'</a><br>Inscrit : '+day(c.created_at)+'<br>Commandes : '+c.commandes+'<br>Total payé : '+c.total+' FCFA<br><button onclick="reset('+c.id+')">Nouveau mot de passe</button><button onclick="status('+c.id+','+!c.refuse+')">'+(c.refuse?'Réactiver':'Refuser')+'</button><button onclick="drop('+c.id+')">Supprimer le compte</button></div>'});
  s+='<h2>Forfaits</h2>'+D.products.map(function(p){return '<div class="c">'+e(p.nom)+' : '+p.prix+' FCFA '+(p.actif?'':'(désactivé)')+'<br><button onclick="edit('+p.id+')">Modifier</button><button onclick="del('+p.id+')">Supprimer</button></div>'}).join('');
  m.innerHTML=s+'<form id="f" class="c"><input type="hidden" name="id"><select name="type"><option value="illimitee">Illimitée</option><option value="limitee">Limitée</option></select><input name="nom" placeholder="Nom du forfait" required><input name="volume" placeholder="Volume (forfait limité)"><input name="duree" placeholder="Durée de validité" required><input name="prix" type="number" min="1" placeholder="Prix FCFA" required><textarea name="description" placeholder="Description"></textarea><select name="actif"><option value="1">Activé</option><option value="">Désactivé</option></select><button>Enregistrer le forfait</button></form>';
  watch();
@@ -254,7 +274,18 @@ async function act(id,a){var b={id:id,action:a};if(a==='livrer'){b.qr=document.g
 onhashchange=route;route();
 </script></html>`;
 export const config={runtime:'edge'};
+const CORS={'access-control-allow-origin':'*','access-control-allow-methods':'GET,POST,OPTIONS','access-control-allow-headers':'content-type,authorization,x-admin','access-control-max-age':'86400'};
 export default async function handler(req){
+ const res=await route(req);
+ const u=new URL(req.url),p=u.searchParams.get('p')||u.pathname,origin=req.headers.get('origin');
+ if(!p.startsWith('/api/')||!origin||origin===u.origin) return res;
+ const h=new Headers(res.headers);for(const k in CORS)h.set(k,CORS[k]);
+ const c=h.get('set-cookie');let body=res.body;
+ if(c&&res.ok){h.delete('set-cookie');body=JSON.stringify({...await res.json(),token:(c.match(/^sid=([0-9a-f-]*)/)||[])[1]||''});}
+ return new Response(body,{status:res.status,headers:h});
+}
+async function route(req){
+ if(req.method==='OPTIONS') return new Response(null,{status:204,headers:CORS});
  const env={DATABASE_URL:process.env.DATABASE_URL,ADMIN_PASSWORD:process.env.ADMIN_PASSWORD};
  const u=new URL(req.url);
  const p=u.searchParams.get('p')||u.pathname;
